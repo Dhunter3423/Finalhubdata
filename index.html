@@ -1651,7 +1651,9 @@ function assembleMonth(parsed, monthOverride) {
     seriesDefault = months.filter(m => perFile.every(set => set.has(m))).sort((a, b) => monthIndexAny(a) - monthIndexAny(b)).pop() || null;
   }
   const kpiMonths = parsed.some(p => p.kind === 'kpi') ? monthsFullyCovered(weeksCovering()).sort((a, b) => monthIndexAny(a) - monthIndexAny(b)) : [];
-  const month = monthOverride || seriesDefault || months[0] || kpiMonths[kpiMonths.length - 1] || (b2a && b2a.data.months.slice().sort((a, b) => monthIndexAny(a) - monthIndexAny(b)).filter(m => ['CO','TX','AZ','NV_ID','aba','sbs'].some(k => b2a.data.tabs[k] && b2a.data.tabs[k][m] && b2a.data.tabs[k][m]['Patient Census'] > 0)).pop()) || null;
+  const onSite = loadStore();
+  const kpiDefault = kpiMonths.filter(m => onSite[m]).pop() || kpiMonths[kpiMonths.length - 1];   // prefer a month already on the site
+  const month = monthOverride || seriesDefault || months[0] || kpiDefault || (b2a && b2a.data.months.slice().sort((a, b) => monthIndexAny(a) - monthIndexAny(b)).filter(m => ['CO','TX','AZ','NV_ID','aba','sbs'].some(k => b2a.data.tabs[k] && b2a.data.tabs[k][m] && b2a.data.tabs[k][m]['Patient Census'] > 0)).pop()) || null;
   const warnings = [];
   if (months.length > 1 && !seriesFiles.length) warnings.push('The P&L files cover different months (' + months.join(', ') + '). Using ' + month + '.');
   const row = {}; RAW_COLS.forEach(k => row[k] = null);
@@ -1683,6 +1685,13 @@ function assembleMonth(parsed, monthOverride) {
   });
   row.other_rev = 0; row.other_gp = 0;
 
+  // A KPI-only drop onto a month already on the site keeps that month's figures and only adds volume
+  const kpiOnly = !pnls.length && !b2a && parsed.some(p => p.kind === 'kpi');
+  const existing = month ? loadStore()[month] : null;
+  if (kpiOnly && existing) {
+    RAW_COLS.forEach(k => { if (row[k] == null && existing[k] != null && existing[k] !== '') row[k] = existing[k]; });
+    ['aba', 'therapy', 'sbs', 'CO', 'TX', 'AZ', 'NV_ID'].forEach(k => { if (!src[k]) src[k] = 'already on site'; });
+  }
   // Volume from the Weekly KPI Reporting PDF (weekday-weighted Sunday-to-Saturday weeks), where B2A left a blank
   let b2aNoted = false;
   if (month) {
@@ -1720,7 +1729,14 @@ function assembleMonth(parsed, monthOverride) {
   }
   if (seriesFiles.length) warnings.push('Trailing-months export: it has no office or allocation columns, so state figures equal the department total and net income and EBITDA are before branch and corporate allocations.');
   if (!b2a && !b2aNoted) warnings.push('No Budget to Actuals workbook: visits and hours left blank.');
-  return { month, row, warnings, src, files: [...new Set(parsed.map(p => p.file))] };
+  if (kpiOnly) {
+    // Volume-only update: the "no figures" noise does not apply
+    for (let i = warnings.length - 1; i >= 0; i--) if (/no figures found for|Consolidated net income and EBITDA left blank|hours not found in Budget to Actuals|No Budget to Actuals workbook/.test(warnings[i])) warnings.splice(i, 1);
+    warnings.unshift(existing
+      ? `${month} is already on the site: revenue, gross profit, net income and EBITDA are kept as they are; only volume from the Weekly KPI report is added or filled in.`
+      : `Volume only: ${month} would be added with visits and hours from the Weekly KPI report but no revenue, so it would show as $0 in the comparison views until the P&L pack for ${month} is dropped. Usually better to wait for the P&L; the weeks themselves are saved either way.`);
+  }
+  return { month, row, warnings, src, files: [...new Set(parsed.map(p => p.file))], kpiOnly };
 }
 function monthIndexAny(m) { return yearOf(m) * 12 + monOf(m); }
 
@@ -1785,7 +1801,7 @@ function renderReview() {
   const p = pendingMonth, exists = hasMonth(p.month);
   const avail = availableMonths();
   const picker = avail.length > 1 ? ` <select class="month-select" style="margin-left:10px;padding:6px 10px;font-size:13px" onchange="reassemble(this.value)">${avail.map(m => `<option value="${m}"${m === p.month ? ' selected' : ''}>${m}</option>`).join('')}</select>` : '';
-  let h = wh + `<div class="load-head"><div><span class="load-month">${esc(p.month)}</span>${picker} ${exists ? '<span class="load-pill warn">will replace the existing month</span>' : '<span class="load-pill">new month</span>'}</div><div class="load-files">${p.files.map(esc).join(' · ')}</div></div>`;
+  let h = wh + `<div class="load-head"><div><span class="load-month">${esc(p.month)}</span>${picker} ${exists ? (p.kpiOnly ? '<span class="load-pill">volume update to the existing month</span>' : '<span class="load-pill warn">will replace the existing month</span>') : '<span class="load-pill">new month</span>'}</div><div class="load-files">${p.files.map(esc).join(' · ')}</div></div>`;
   if (p.warnings.length) h += '<ul class="load-warnlist">' + p.warnings.map(w => `<li>${esc(w)}</li>`).join('') + '</ul>';
   const inp = (k) => `<input class="load-input" data-key="${k}" value="${p.row[k] == null ? '' : p.row[k]}" onchange="pendingMonth.row['${k}'] = this.value === '' ? null : +this.value">`;
   h += '<div class="load-grid">';
@@ -1798,7 +1814,7 @@ function renderReview() {
   h += '<table><thead><tr><th>Therapy state</th><th>Revenue</th><th>Gross profit</th><th>Net income</th><th>Visits</th><th>Source</th></tr></thead><tbody>';
   ['CO','TX','AZ','NV_ID'].forEach(k => { h += `<tr><td>${STATES[k].label}</td><td>${inp(k + '_rev')}</td><td>${inp(k + '_gp')}</td><td>${inp(k + '_ni')}</td><td>${inp(k + '_visits')}</td><td class="load-src">${esc(p.src[k] || '')}</td></tr>`; });
   h += '</tbody></table></div>';
-  h += `<div class="load-actions"><button class="btn" onclick="commitMonth()">${exists ? 'Replace' : 'Add'} ${esc(p.month)} on this site</button><button class="btn btn-ghost" onclick="pendingMonth = null; renderReview()">Cancel</button><span class="picker-hint">Figures are editable before you add them. State EBITDA is set equal to state net income.</span></div>`;
+  h += `<div class="load-actions"><button class="btn" onclick="commitMonth()">${exists ? (p.kpiOnly ? 'Update volume for' : 'Replace') : 'Add'} ${esc(p.month)} on this site</button><button class="btn btn-ghost" onclick="pendingMonth = null; renderReview()">Cancel</button><span class="picker-hint">Figures are editable before you add them. State EBITDA is set equal to state net income.</span></div>`;
   box.innerHTML = h;
 }
 
